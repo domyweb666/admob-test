@@ -1,0 +1,71 @@
+name: iPhone 模擬器測試廣告
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  sim:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: 快取 Godot 與匯出範本
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: godot-4.8-admob-5.1.0-v1
+      - name: 下載並核對
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p dl && cd dl
+          G=https://github.com/godotengine/godot/releases/download/4.8-stable
+          P=https://github.com/poingstudios/godot-admob-plugin/releases/download/v5.1.0
+          curl -sSLf --retry 3 -o godot.zip $G/Godot_v4.8-stable_macos.arm64.zip & A=$!
+          curl -sSLf --retry 3 -o t.tpz $G/Godot_v4.8-stable_export_templates.tpz & B=$!
+          curl -sSLf --retry 3 -o plugin.zip $P/poing-godot-admob-v5.1.0.zip
+          curl -sSLf --retry 3 -o ios.zip $P/ios-template-v4.8.0.zip
+          wait $A; wait $B
+          shasum -a 256 -c - <<'S'
+          dfeed8673bc0795672fd895cec7ec0b0a7fe11185b1bff75cfe9883af6f1868a  godot.zip
+          b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78  t.tpz
+          8c53ff52719edf6a81cc7d32a9cdaad2d9e11693c85faca25008a1c19355726f  plugin.zip
+          98fa1d7c459185f24b80b6bd2fcb8b12c8e3b3c98118c0baf407b59b0457755e  ios.zip
+          S
+          unzip -qj t.tpz templates/ios.zip templates/version.txt -d tpl && rm t.tpz
+      - name: 裝好 Godot 與外掛
+        run: |
+          set -e
+          unzip -q dl/godot.zip -d "$RUNNER_TEMP/godot"
+          T="$HOME/Library/Application Support/Godot/export_templates/4.8.stable"; mkdir -p "$T"; cp dl/tpl/* "$T/"
+          unzip -q dl/plugin.zip -d "$RUNNER_TEMP/plugin"; cp -R "$RUNNER_TEMP/plugin/poing-godot-admob/addons" .
+          mkdir -p addons/admob/ios/bin addons/admob/android/bin build
+          unzip -qo dl/ios.zip -d addons/admob/ios/bin
+          echo 'const VERSION := "5.1.0"' > addons/admob/android/bin/package.gd
+      - name: 選用最新的正式版 Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"
+          xcodebuild -version
+      - name: 用 Godot 產生 iPhone 專案
+        run: |
+          G="$(ls -d "$RUNNER_TEMP"/godot/*.app | head -1)/Contents/MacOS/Godot"
+          "$G" --headless --path . --import > import.log 2>&1 || true
+          "$G" --headless --path . --export-debug iOS build/adtest.ipa > export.log 2>&1 || true
+          grep -E "ERROR|WARNING|AdMob" import.log export.log || true
+          ls build; test -d build/adtest.xcodeproj
+      - name: 編譯模擬器版
+        run: |
+          set -o pipefail
+          xcodebuild -project build/adtest.xcodeproj -scheme adtest -configuration Debug -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath dd ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build 2>&1 | tee xcode.log | grep -E "error|BUILD|Resolved|GoogleMobileAds @" | head -60
+      - name: 跑三種廣告並截圖
+        run: |
+          (brew install facebook/fb/idb-companion && pipx install fb-idb) > idb.log 2>&1 || echo "idb 沒裝成，關廣告那步會失敗"
+          python3 -u run_sim.py "$(ls -d dd/Build/Products/Debug-iphonesimulator/*.app | head -1)" com.example.admobtest
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: result
+          path: |
+            shots
+            *.log
