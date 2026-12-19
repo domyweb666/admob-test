@@ -39,7 +39,7 @@ jobs:
           unzip -q dl/godot.zip -d "$RUNNER_TEMP/godot"
           T="$HOME/Library/Application Support/Godot/export_templates/4.8.stable"; mkdir -p "$T"; cp dl/tpl/* "$T/"
           unzip -q dl/plugin.zip -d "$RUNNER_TEMP/plugin"; cp -R "$RUNNER_TEMP/plugin/poing-godot-admob/addons" .
-          mkdir -p addons/admob/ios/bin addons/admob/android/bin build
+          mkdir -p addons/admob/ios/bin addons/admob/android/bin build; touch build/.gdignore
           unzip -qo dl/ios.zip -d addons/admob/ios/bin
           echo 'const VERSION := "5.1.0"' > addons/admob/android/bin/package.gd
       - name: 選用最新的正式版 Xcode
@@ -52,7 +52,9 @@ jobs:
           "$G" --headless --path . --import > import.log 2>&1 || true
           "$G" --headless --path . --export-debug iOS build/adtest.ipa > export.log 2>&1 || true
           grep -E "ERROR|WARNING|AdMob" import.log export.log || true
-          ls build; test -d build/adtest.xcodeproj
+          ls build
+          ! grep -E "Project export for preset .* failed" export.log
+          plutil -lint build/adtest.xcodeproj/project.pbxproj
       - name: 編譯模擬器版
         run: |
           set -o pipefail
