@@ -3,17 +3,26 @@ on:
   push:
   workflow_dispatch:
 jobs:
-  sim:
-    runs-on: macos-latest
+  # Godot 4.8 的模擬器函式庫只有 x86_64，真機的是 arm64
+  test:
+    name: ${{ matrix.name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: sim-intel, os: macos-26-intel, godot: Godot_v4.8-stable_macos.x86_64.zip, sha: 257f25b6b488a922db01ada7bb417284d77b8655cde27bb7f52a2835db39fdde, sdk: iphonesimulator, dest: iOS Simulator, arch: x86_64}
+          - {name: sim-rosetta, os: macos-latest, godot: Godot_v4.8-stable_macos.arm64.zip, sha: dfeed8673bc0795672fd895cec7ec0b0a7fe11185b1bff75cfe9883af6f1868a, sdk: iphonesimulator, dest: iOS Simulator, arch: x86_64}
+          - {name: device, os: macos-latest, godot: Godot_v4.8-stable_macos.arm64.zip, sha: dfeed8673bc0795672fd895cec7ec0b0a7fe11185b1bff75cfe9883af6f1868a, sdk: iphoneos, dest: iOS, arch: arm64}
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - name: 快取 Godot 與匯出範本
         id: cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: dl
-          key: godot-4.8-admob-5.1.0-v1
+          key: ${{ matrix.godot }}-admob-5.1.0
       - name: 下載並核對
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
@@ -21,18 +30,25 @@ jobs:
           mkdir -p dl && cd dl
           G=https://github.com/godotengine/godot/releases/download/4.8-stable
           P=https://github.com/poingstudios/godot-admob-plugin/releases/download/v5.1.0
-          curl -sSLf --retry 3 -o godot.zip $G/Godot_v4.8-stable_macos.arm64.zip & A=$!
+          curl -sSLf --retry 3 -o godot.zip $G/${{ matrix.godot }} & A=$!
           curl -sSLf --retry 3 -o t.tpz $G/Godot_v4.8-stable_export_templates.tpz & B=$!
           curl -sSLf --retry 3 -o plugin.zip $P/poing-godot-admob-v5.1.0.zip
           curl -sSLf --retry 3 -o ios.zip $P/ios-template-v4.8.0.zip
           wait $A; wait $B
           shasum -a 256 -c - <<'S'
-          dfeed8673bc0795672fd895cec7ec0b0a7fe11185b1bff75cfe9883af6f1868a  godot.zip
+          ${{ matrix.sha }}  godot.zip
           b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78  t.tpz
           8c53ff52719edf6a81cc7d32a9cdaad2d9e11693c85faca25008a1c19355726f  plugin.zip
           98fa1d7c459185f24b80b6bd2fcb8b12c8e3b3c98118c0baf407b59b0457755e  ios.zip
           S
           unzip -qj t.tpz templates/ios.zip templates/version.txt -d tpl && rm t.tpz
+      - name: 存快取
+        if: steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: ${{ matrix.godot }}-admob-5.1.0
       - name: 裝好 Godot 與外掛
         run: |
           set -e
@@ -55,19 +71,20 @@ jobs:
           ls build
           ! grep -E "Project export for preset .* failed" export.log
           plutil -lint build/adtest.xcodeproj/project.pbxproj
-      - name: 編譯模擬器版
+      - name: 編譯
         run: |
           set -o pipefail
-          xcodebuild -project build/adtest.xcodeproj -scheme adtest -configuration Debug -sdk iphonesimulator \
-            -destination 'generic/platform=iOS Simulator' -derivedDataPath dd ARCHS=arm64 CODE_SIGNING_ALLOWED=NO build 2>&1 | tee xcode.log | grep -E "error|BUILD|Resolved|GoogleMobileAds @" | head -60
+          xcodebuild -project build/adtest.xcodeproj -scheme adtest -configuration Debug -sdk ${{ matrix.sdk }} \
+            -destination 'generic/platform=${{ matrix.dest }}' -derivedDataPath dd ARCHS=${{ matrix.arch }} ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build 2>&1 | tee xcode.log | grep -E "error: |BUILD|GoogleMobileAds: |Undefined symbols"
       - name: 跑三種廣告並截圖
+        if: matrix.sdk == 'iphonesimulator'
         run: |
           (brew install facebook/fb/idb-companion && pipx install fb-idb) > idb.log 2>&1 || echo "idb 沒裝成，關廣告那步會失敗"
           python3 -u run_sim.py "$(ls -d dd/Build/Products/Debug-iphonesimulator/*.app | head -1)" com.example.admobtest
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: result
+          name: result-${{ matrix.name }}
           path: |
             shots
             *.log
