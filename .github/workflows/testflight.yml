@@ -1,0 +1,94 @@
+name: 上傳 TestFlight
+# 只能手動執行。沒設定簽章用的 secrets 時，只做不簽章的封存，檢查流程通不通。
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  testflight:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      BUNDLE_ID: ${{ vars.BUNDLE_ID }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 快取 Godot 與匯出範本
+        id: cache
+        uses: actions/cache/restore@v4
+        with:
+          path: dl
+          key: Godot_v4.8-stable_macos.arm64.zip-admob-5.1.0
+      - name: 下載並核對
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          mkdir -p dl && cd dl
+          G=https://github.com/godotengine/godot/releases/download/4.8-stable
+          P=https://github.com/poingstudios/godot-admob-plugin/releases/download/v5.1.0
+          curl -sSLf --retry 3 -o godot.zip $G/Godot_v4.8-stable_macos.arm64.zip & A=$!
+          curl -sSLf --retry 3 -o t.tpz $G/Godot_v4.8-stable_export_templates.tpz & B=$!
+          curl -sSLf --retry 3 -o plugin.zip $P/poing-godot-admob-v5.1.0.zip
+          curl -sSLf --retry 3 -o ios.zip $P/ios-template-v4.8.0.zip
+          wait $A; wait $B
+          shasum -a 256 -c - <<'S'
+          dfeed8673bc0795672fd895cec7ec0b0a7fe11185b1bff75cfe9883af6f1868a  godot.zip
+          b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78  t.tpz
+          8c53ff52719edf6a81cc7d32a9cdaad2d9e11693c85faca25008a1c19355726f  plugin.zip
+          98fa1d7c459185f24b80b6bd2fcb8b12c8e3b3c98118c0baf407b59b0457755e  ios.zip
+          S
+          unzip -qj t.tpz templates/ios.zip templates/version.txt -d tpl && rm t.tpz
+      - name: 存快取
+        if: steps.cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: dl
+          key: Godot_v4.8-stable_macos.arm64.zip-admob-5.1.0
+      - name: 裝好 Godot 與外掛
+        run: |
+          set -e
+          unzip -q dl/godot.zip -d "$RUNNER_TEMP/godot"
+          T="$HOME/Library/Application Support/Godot/export_templates/4.8.stable"; mkdir -p "$T"; cp dl/tpl/* "$T/"
+          unzip -q dl/plugin.zip -d "$RUNNER_TEMP/plugin"; cp -R "$RUNNER_TEMP/plugin/poing-godot-admob/addons" .
+          mkdir -p addons/admob/ios/bin addons/admob/android/bin build; touch build/.gdignore
+          unzip -qo dl/ios.zip -d addons/admob/ios/bin
+          echo 'const VERSION := "5.1.0"' > addons/admob/android/bin/package.gd
+      - name: 選用最新的正式版 Xcode
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | grep -vi beta | sort -V | tail -1)"
+          xcodebuild -version
+      - name: 用 Godot 產生 iPhone 專案
+        run: |
+          [ -z "$APPLE_TEAM_ID" ] || sed -i '' "s/ABCDE12345/$APPLE_TEAM_ID/" export_presets.cfg
+          [ -z "$BUNDLE_ID" ] || sed -i '' "s/com.example.admobtest/$BUNDLE_ID/" export_presets.cfg
+          G="$(ls -d "$RUNNER_TEMP"/godot/*.app | head -1)/Contents/MacOS/Godot"
+          "$G" --headless --path . --import > import.log 2>&1 || true
+          "$G" --headless --path . --export-release iOS build/adtest.ipa > export.log 2>&1 || true
+          ! grep -E "Project export for preset .* failed" export.log
+          plutil -lint build/adtest.xcodeproj/project.pbxproj
+      - name: 封存並上傳
+        env:
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+        run: |
+          set -eo pipefail
+          A="$RUNNER_TEMP/adtest.xcarchive"; F='error: |ARCHIVE|EXPORT|Upload|upload'
+          COMMON=(-project build/adtest.xcodeproj -scheme adtest -configuration Release -destination generic/platform=iOS -archivePath "$A" "CURRENT_PROJECT_VERSION=$GITHUB_RUN_NUMBER")
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8" ] || [ -z "$APPLE_TEAM_ID" ] || [ -z "$BUNDLE_ID" ]; then
+            echo "::notice::簽章設定還沒填齊，只做不簽章的封存"
+            xcodebuild "${COMMON[@]}" CODE_SIGNING_ALLOWED=NO archive 2>&1 | tee xcode.log | grep -E "$F"
+            P=$(ls -d "$A"/Products/Applications/*.app); /usr/libexec/PlistBuddy -c 'Print :GADApplicationIdentifier' -c 'Print :CFBundleIdentifier' -c 'Print :CFBundleVersion' -c 'Print :MinimumOSVersion' "$P/Info.plist"; ls "$P" | head -30
+            exit 0
+          fi
+          K="$RUNNER_TEMP/AuthKey.p8"; trap 'rm -f "$K"' EXIT
+          BODY=$(printf '%s' "$ASC_KEY_P8" | tr -d '\r' | sed -e 's/-----BEGIN PRIVATE KEY-----//' -e 's/-----END PRIVATE KEY-----//' | tr -d ' \t\n')
+          { echo "-----BEGIN PRIVATE KEY-----"; printf '%s\n' "$BODY" | fold -w 64; echo "-----END PRIVATE KEY-----"; } > "$K"
+          openssl pkey -in "$K" -noout 2>/dev/null || { echo "::error::ASC_KEY_P8 不是有效的 .p8 金鑰"; exit 1; }
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$K" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          xcodebuild "${COMMON[@]}" "${AUTH[@]}" CODE_SIGN_STYLE=Automatic "CODE_SIGN_IDENTITY=Apple Development" PROVISIONING_PROFILE_SPECIFIER= "DEVELOPMENT_TEAM=$APPLE_TEAM_ID" archive 2>&1 | tee xcode.log | grep -E "$F"
+          O="$RUNNER_TEMP/o.plist"; plutil -create xml1 "$O"
+          plutil -insert method -string app-store-connect "$O"; plutil -insert destination -string upload "$O"
+          plutil -insert signingStyle -string automatic "$O"; plutil -insert teamID -string "$APPLE_TEAM_ID" "$O"
+          xcodebuild -exportArchive -archivePath "$A" -exportOptionsPlist "$O" -exportPath "$RUNNER_TEMP/out" "${AUTH[@]}" 2>&1 | grep -E "$F"

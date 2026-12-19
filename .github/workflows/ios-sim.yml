@@ -1,6 +1,5 @@
 name: iPhone 模擬器測試廣告
 on:
-  push:
   workflow_dispatch:
 jobs:
   # Godot 4.8 的模擬器函式庫只有 x86_64，真機的是 arm64
