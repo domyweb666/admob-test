@@ -71,6 +71,13 @@ jobs:
           ls build
           ! grep -E "Project export for preset .* failed" export.log
           plutil -lint build/adtest.xcodeproj/project.pbxproj
+      - name: 頂替模擬器版缺少的 AccessKit
+        if: matrix.sdk == 'iphonesimulator'
+        run: |
+          set -e
+          L=build/AccessKit.xcframework/ios-arm64-simulator/libaccesskit.a; test -f "$L"
+          xcrun -sdk iphonesimulator clang -target x86_64-apple-ios15.0-simulator -c accesskit_stub.c -o stub.o
+          xcrun libtool -static -o "$L" stub.o; lipo -info "$L"
       - name: 編譯
         run: |
           set -o pipefail
